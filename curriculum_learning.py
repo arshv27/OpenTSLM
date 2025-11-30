@@ -106,6 +106,18 @@ class CurriculumTrainer:
             name = name.replace("__", "_")
         return name
 
+    def _get_max_samples(self) -> Optional[int]:
+        """Calculate max_samples based on subsample_pct if provided."""
+        if self.subsample_pct is None:
+            return None
+        # ECG-QA test set has ~5000 samples, assuming similar for other splits
+        # This is a rough estimate - actual subsampling happens in dataset
+        estimated_dataset_size = 5000
+        max_samples = int(estimated_dataset_size * self.subsample_pct / 100.0)
+        if self.rank == 0 and max_samples > 0:
+            print(f"📊 Subsampling dataset to ~{max_samples} samples ({self.subsample_pct}%)")
+        return max_samples if max_samples > 0 else None
+
     def __init__(
         self,
         model_type: str,
@@ -115,6 +127,7 @@ class CurriculumTrainer:
         dist_backend: str = "nccl",
         local_rank: int = int(os.environ.get("LOCAL_RANK", 0)),
         llm_id: str = None,
+        subsample_pct: float = None,
     ):
         """
         Initialize the curriculum trainer.
@@ -127,6 +140,7 @@ class CurriculumTrainer:
             dist_backend: Distributed backend
             local_rank: Local GPU rank
             llm_id: LLM model ID (e.g., 'google/medgemma-2b', 'meta-llama/Llama-3.2-1B')
+            subsample_pct: Percentage of dataset to use (e.g., 1.0 for 1%)
         """
         self.model_type = model_type
         self.device = device or self._get_device()
@@ -136,6 +150,7 @@ class CurriculumTrainer:
             )
         self.llm_id = llm_id
         self.llm_id_safe = self._sanitize_llm_id(llm_id)
+        self.subsample_pct = subsample_pct
 
         # Distributed training parameters
         self.gradient_checkpointing = gradient_checkpointing
@@ -907,6 +922,7 @@ class CurriculumTrainer:
         batch_size: int = None,
         eval_only: bool = False,
         sampler=None,
+        force_eval: bool = False,
     ) -> Dict[str, Any]:
         """Generic training function for any stage."""
         epoch = None
@@ -937,89 +953,144 @@ class CurriculumTrainer:
                 f"Eval-only mode requires a checkpoint for {stage_name}, but none found at {os.path.join(self.results_dir, stage_name, 'checkpoints', 'best_model.pt')}"
             )
 
-        # Load previous stage model and display metrics
-        try:
-            previous_stage_info = self._load_previous_stage_model(stage_name)
-            if previous_stage_info:
-                if self.rank == 0:
-                    print(f"📂 Loading best model from {previous_stage_info['stage']}:")
-                    print(f"   Achieved at epoch: {previous_stage_info['epoch']}")
-                    val_loss = previous_stage_info["val_loss"]
-                    if isinstance(val_loss, (int, float)):
-                        print(f"   Validation loss: {val_loss:.4f}")
-                    else:
-                        print(f"   Validation loss: {val_loss}")
-                    for metric, value in previous_stage_info["metrics"].items():
-                        if isinstance(value, (int, float)):
-                            print(f"   {metric}: {value:.4f}")
+        # In eval_only mode, skip loading previous stage (checkpoint verified above)
+        if not eval_only:
+            # Load previous stage model and display metrics
+            try:
+                previous_stage_info = self._load_previous_stage_model(stage_name)
+                if previous_stage_info:
+                    if self.rank == 0:
+                        print(f"📂 Loading best model from {previous_stage_info['stage']}:")
+                        print(f"   Achieved at epoch: {previous_stage_info['epoch']}")
+                        val_loss = previous_stage_info["val_loss"]
+                        if isinstance(val_loss, (int, float)):
+                            print(f"   Validation loss: {val_loss:.4f}")
                         else:
-                            print(f"   {metric}: {value}")
-                    print()
-            else:
-                # Only allow fresh model for first stage
-                if stage_name != CURRICULUM_STAGES[0]:
-                    raise RuntimeError(
-                        f"Cannot start {stage_name} with fresh model. Previous stage {CURRICULUM_STAGES[CURRICULUM_STAGES.index(stage_name) - 1]} must be completed first."
-                    )
-                if self.rank == 0:
-                    print("🆕 Starting with fresh model (first stage)")
-                    print()
-        except Exception as e:
-            if self.rank == 0:
-                print(f"❌ Error loading previous stage: {e}")
-            raise Exception(f"Error loading previous stage: {e}")
-
-        # Check if evaluation was already completed
-        evaluation_completed = self._is_evaluation_completed(stage_name)
-        if evaluation_completed and self.rank == 0:
-            print(
-                f"✅ Evaluation already completed for {stage_name}, skipping training and evaluation"
-            )
-            print(f"📂 Loading existing metrics...")
-
-            # Load and return existing metrics
-            metrics_file = os.path.join(
-                self.results_dir, stage_name, "results", "metrics.json"
-            )
-            with open(metrics_file, "r") as f:
-                metrics = json.load(f)
-
-            print(f"📊 Existing results for {stage_name}:")
-            for metric, value in metrics.items():
-                if isinstance(value, (int, float)):
-                    print(f"   {metric}: {value:.4f}")
+                            print(f"   Validation loss: {val_loss}")
+                        for metric, value in previous_stage_info["metrics"].items():
+                            if isinstance(value, (int, float)):
+                                print(f"   {metric}: {value:.4f}")
+                            else:
+                                print(f"   {metric}: {value}")
+                        print()
                 else:
-                    print(f"   {metric}: {value}")
+                    # Only allow fresh model for first stage
+                    if stage_name != CURRICULUM_STAGES[0]:
+                        raise RuntimeError(
+                            f"Cannot start {stage_name} with fresh model. Previous stage {CURRICULUM_STAGES[CURRICULUM_STAGES.index(stage_name) - 1]} must be completed first."
+                        )
+                    if self.rank == 0:
+                        print("🆕 Starting with fresh model (first stage)")
+                        print()
+            except Exception as e:
+                if self.rank == 0:
+                    print(f"❌ Error loading previous stage: {e}")
+                raise Exception(f"Error loading previous stage: {e}")
+
+        # Check if evaluation was already completed (skip if force_eval is True)
+        evaluation_completed = self._is_evaluation_completed(stage_name)
+        if evaluation_completed and not force_eval:
+            if self.rank == 0:
+                print(
+                    f"✅ Evaluation already completed for {stage_name}, skipping training and evaluation"
+                )
+                print(f"📂 Loading existing metrics...")
+
+                # Load and return existing metrics
+                metrics_file = os.path.join(
+                    self.results_dir, stage_name, "results", "metrics.json"
+                )
+                with open(metrics_file, "r") as f:
+                    metrics = json.load(f)
+
+                print(f"📊 Existing results for {stage_name}:")
+                for metric, value in metrics.items():
+                    if isinstance(value, (int, float)):
+                        print(f"   {metric}: {value:.4f}")
+                    else:
+                        print(f"   {metric}: {value}")
 
             return metrics
+        elif evaluation_completed and force_eval and self.rank == 0:
+            print(f"🔄 Force eval enabled, re-running evaluation for {stage_name}...")
 
         # Enable LoRA if needed for this stage
         self._enable_lora_if_needed(stage_name)
 
-        # Initialize optimizer and scheduler
+        # In eval_only mode, skip creating train dataset, optimizer, and scheduler
+        if eval_only:
+            # Only create test loader for evaluation
+            max_samples = self._get_max_samples()
+            try:
+                test_ds = dataset_class("test", EOS_TOKEN=self._get_model().get_eos_token(),
+                                       max_samples=max_samples)
+            except TypeError:
+                test_ds = dataset_class("test", EOS_TOKEN=self._get_model().get_eos_token())
+            
+            test_loader = self._merge_data_loaders(
+                [test_ds],
+                shuffle=False,
+                batch_size=batch_size,
+                patch_size=PATCH_SIZE,
+                distribute_data=self.world_size > 1,
+            )
+            
+            # Load checkpoint for evaluation
+            self._load_checkpoint(stage_name, None, None, eval_only=True)
+            
+            if self.rank == 0:
+                print(f"⏭️  Skipping training setup (eval_only mode)")
+                print(f"📂 Running evaluation on test set")
+            
+            # Run evaluation using existing method
+            metrics = self._evaluate_stage(
+                stage_name, test_loader, stage_name, metric_func, epoch=0
+            )
+            
+            return metrics
+
+        # Initialize optimizer and scheduler (only for training)
         optimizer = self._get_optimizer(batch_size, lr_encoder, lr_projector, lr_base)
 
-        # Create data loaders
+        # Create data loaders (training mode)
         if sampler is not None:
             if self.world_size > 1:
                 get_logger().warning(
                     "BalancedBatchSampler was provided, but distributed training (DDP) is enabled. BalancedBatchSampler will NOT be used. Data will be sharded using DistributedSampler instead. Typically for stage3_cot it is better to use BalancedBatchSampler, if dataset is imbalanced."
                 )
+                # Create dataset with max_samples if supported
+                max_samples = self._get_max_samples()
+                try:
+                    train_ds = dataset_class(
+                        "train", EOS_TOKEN=self._get_model().get_eos_token(),
+                        max_samples=max_samples
+                    )
+                except TypeError:
+                    # Dataset doesn't support max_samples parameter
+                    train_ds = dataset_class(
+                        "train", EOS_TOKEN=self._get_model().get_eos_token()
+                    )
+                
                 train_loader = self._merge_data_loaders(
-                    [
-                        dataset_class(
-                            "train", EOS_TOKEN=self._get_model().get_eos_token()
-                        )
-                    ],
+                    [train_ds],
                     shuffle=True,
                     batch_size=batch_size,
                     patch_size=PATCH_SIZE,
                     distribute_data=True,
                 )
             else:
-                train_dataset = dataset_class(
-                    "train", EOS_TOKEN=self._get_model().get_eos_token()
-                )
+                # Create dataset with max_samples if supported
+                max_samples = self._get_max_samples()
+                try:
+                    train_dataset = dataset_class(
+                        "train", EOS_TOKEN=self._get_model().get_eos_token(),
+                        max_samples=max_samples
+                    )
+                except TypeError:
+                    # Dataset doesn't support max_samples parameter
+                    train_dataset = dataset_class(
+                        "train", EOS_TOKEN=self._get_model().get_eos_token()
+                    )
                 train_loader = DataLoader(
                     train_dataset,
                     batch_sampler=sampler,
@@ -1028,24 +1099,47 @@ class CurriculumTrainer:
                     ),
                 )
         else:
+            # Create dataset with max_samples if supported
+            max_samples = self._get_max_samples()
+            try:
+                train_ds = dataset_class("train", EOS_TOKEN=self._get_model().get_eos_token(),
+                                       max_samples=max_samples)
+            except TypeError:
+                train_ds = dataset_class("train", EOS_TOKEN=self._get_model().get_eos_token())
+            
             train_loader = self._merge_data_loaders(
-                [dataset_class("train", EOS_TOKEN=self._get_model().get_eos_token())],
+                [train_ds],
                 shuffle=True,
                 batch_size=batch_size,
                 patch_size=PATCH_SIZE,
                 distribute_data=self.world_size > 1,
             )
 
+        # Create validation dataset with max_samples if supported
+        max_samples = self._get_max_samples()
+        try:
+            val_ds = dataset_class("validation", EOS_TOKEN=self._get_model().get_eos_token(),
+                                  max_samples=max_samples)
+        except TypeError:
+            val_ds = dataset_class("validation", EOS_TOKEN=self._get_model().get_eos_token())
+        
         val_loader = self._merge_data_loaders(
-            [dataset_class("validation", EOS_TOKEN=self._get_model().get_eos_token())],
+            [val_ds],
             shuffle=False,
             batch_size=1,
             patch_size=PATCH_SIZE,
             distribute_data=False,  # Don't distribute validation
         )
 
+        # Create test dataset with max_samples if supported
+        try:
+            test_ds = dataset_class("test", EOS_TOKEN=self._get_model().get_eos_token(),
+                                   max_samples=max_samples)
+        except TypeError:
+            test_ds = dataset_class("test", EOS_TOKEN=self._get_model().get_eos_token())
+        
         test_loader = self._merge_data_loaders(
-            [dataset_class("test", EOS_TOKEN=self._get_model().get_eos_token())],
+            [test_ds],
             shuffle=False,
             batch_size=1,
             patch_size=PATCH_SIZE,
@@ -1067,7 +1161,7 @@ class CurriculumTrainer:
 
         # Load previous checkpoint if exists (for resuming current stage)
         best_epoch, best_val_loss = self._load_checkpoint(
-            stage_name, optimizer, scheduler, eval_only=eval_only
+            stage_name, optimizer, scheduler, eval_only=False
         )
         if best_epoch is not None:
             print(
@@ -1079,141 +1173,133 @@ class CurriculumTrainer:
             print(f"🆕 Starting fresh training for {stage_name}")
             best_val_loss = float("inf")  # Ensure proper initialization
 
-        # Skip training loop if eval_only is True
-        if eval_only:
+        # Training loop
+        epochs_no_improve = 0
+        start_epoch = best_epoch + 1 if best_epoch is not None else 1
+        for epoch in range(start_epoch, num_epochs + 1):
+            # Set epoch for distributed sampler
+            if hasattr(train_loader.sampler, "set_epoch"):
+                train_loader.sampler.set_epoch(epoch)
+
+            # Training
+            self.model.train()
+            running_loss = 0.0
+            prog = tqdm(
+                train_loader,
+                desc=f"Epoch {epoch}/{num_epochs}",
+                disable=self.rank != 0,
+            )
+            for i, batch in enumerate(prog):
+                # DEBUG PRINT: Only for the first batch of the first epoch
+                if epoch == start_epoch and i == 0:
+                    print(f"[DEBUG] Batch {i} - batch size: {len(batch)}")
+                    if isinstance(batch, list) and isinstance(batch[0], dict):
+                        for k, v in batch[0].items():
+                            if hasattr(v, "shape"):
+                                print(f"[DEBUG] Sample key '{k}' shape: {v.shape}")
+                            elif isinstance(v, list):
+                                print(
+                                    f"[DEBUG] Sample key '{k}' list length: {len(v)}"
+                                )
+                    import torch
+
+                    print(
+                        torch.cuda.memory_summary()
+                        if torch.cuda.is_available()
+                        else "No CUDA"
+                    )
+                optimizer.zero_grad()
+                loss = self._get_model().compute_loss(batch)
+                loss.backward()
+
+                # Handle gradient clipping for distributed training
+                clip_grad_norm_(self._get_model().parameters(), GRAD_CLIP_NORM)
+
+                optimizer.step()
+                scheduler.step()
+
+                running_loss += loss.item()
+                if self.rank == 0:
+                    prog.set_postfix(
+                        loss=f"{loss.item():.4f}",
+                        lr=f"{scheduler.get_last_lr()[0]:.2e}",
+                    )
+
+            avg_train_loss = running_loss / len(train_loader)
             if self.rank == 0:
-                print(f"⏭️  Skipping training loop (eval_only mode)")
-                print(f"📂 Using existing checkpoint for evaluation")
-            epoch = best_epoch
-            epochs_no_improve = 0
-        else:
-            # Training loop
-            epochs_no_improve = 0
-            start_epoch = best_epoch + 1 if best_epoch is not None else 1
-            for epoch in range(start_epoch, num_epochs + 1):
-                # Set epoch for distributed sampler
-                if hasattr(train_loader.sampler, "set_epoch"):
-                    train_loader.sampler.set_epoch(epoch)
+                tqdm.write(f"Epoch {epoch} — train loss: {avg_train_loss:.4f}")
 
-                # Training
-                self.model.train()
-                running_loss = 0.0
-                prog = tqdm(
-                    train_loader,
-                    desc=f"Epoch {epoch}/{num_epochs}",
+            # Validation
+            val_loss = 0.0
+            self.model.eval()
+            with torch.no_grad():
+                for batch in tqdm(
+                    val_loader,
+                    desc=f"Validating {stage_name}",
                     disable=self.rank != 0,
+                ):
+                    val_loss += self._get_model().compute_loss(batch).item()
+
+            avg_val_loss = val_loss / len(val_loader)
+
+            # Synchronize validation loss across all ranks
+            if dist.is_initialized():
+                val_loss_tensor = torch.tensor(avg_val_loss, device=self.device)
+                dist.all_reduce(val_loss_tensor, op=dist.ReduceOp.SUM)
+                avg_val_loss = val_loss_tensor.item() / self.world_size
+
+            if self.rank == 0:
+                tqdm.write(f"Epoch {epoch} — val   loss: {avg_val_loss:.4f}")
+                tqdm.write(f"Epoch {epoch} — best  loss: {best_val_loss:.4f}")
+
+            # Save loss history for this epoch
+            self._save_loss_history(stage_name, epoch, avg_train_loss, avg_val_loss)
+
+            # Early stopping - all ranks need to make the same decision
+            should_save = avg_val_loss + 1e-4 < best_val_loss
+            if dist.is_initialized():
+                save_tensor = torch.tensor(
+                    1 if should_save else 0, device=self.device
                 )
-                for i, batch in enumerate(prog):
-                    # DEBUG PRINT: Only for the first batch of the first epoch
-                    if epoch == start_epoch and i == 0:
-                        print(f"[DEBUG] Batch {i} - batch size: {len(batch)}")
-                        if isinstance(batch, list) and isinstance(batch[0], dict):
-                            for k, v in batch[0].items():
-                                if hasattr(v, "shape"):
-                                    print(f"[DEBUG] Sample key '{k}' shape: {v.shape}")
-                                elif isinstance(v, list):
-                                    print(
-                                        f"[DEBUG] Sample key '{k}' list length: {len(v)}"
-                                    )
-                        import torch
+                dist.all_reduce(save_tensor, op=dist.ReduceOp.SUM)
+                should_save = (
+                    save_tensor.item() > 0
+                )  # If any rank thinks we should save, we save
 
-                        print(
-                            torch.cuda.memory_summary()
-                            if torch.cuda.is_available()
-                            else "No CUDA"
-                        )
-                    optimizer.zero_grad()
-                    loss = self._get_model().compute_loss(batch)
-                    loss.backward()
-
-                    # Handle gradient clipping for distributed training
-                    clip_grad_norm_(self._get_model().parameters(), GRAD_CLIP_NORM)
-
-                    optimizer.step()
-                    scheduler.step()
-
-                    running_loss += loss.item()
-                    if self.rank == 0:
-                        prog.set_postfix(
-                            loss=f"{loss.item():.4f}",
-                            lr=f"{scheduler.get_last_lr()[0]:.2e}",
-                        )
-
-                avg_train_loss = running_loss / len(train_loader)
+            if should_save:
+                best_val_loss = avg_val_loss
+                epochs_no_improve = 0
+                self._save_checkpoint(
+                    stage_name, epoch, avg_val_loss, optimizer, scheduler
+                )
                 if self.rank == 0:
-                    tqdm.write(f"Epoch {epoch} — train loss: {avg_train_loss:.4f}")
-
-                # Validation
-                val_loss = 0.0
-                self.model.eval()
-                with torch.no_grad():
-                    for batch in tqdm(
-                        val_loader,
-                        desc=f"Validating {stage_name}",
-                        disable=self.rank != 0,
-                    ):
-                        val_loss += self._get_model().compute_loss(batch).item()
-
-                avg_val_loss = val_loss / len(val_loader)
-
-                # Synchronize validation loss across all ranks
-                if dist.is_initialized():
-                    val_loss_tensor = torch.tensor(avg_val_loss, device=self.device)
-                    dist.all_reduce(val_loss_tensor, op=dist.ReduceOp.SUM)
-                    avg_val_loss = val_loss_tensor.item() / self.world_size
-
+                    tqdm.write("✔️  New best model saved.\n")
+            else:
+                epochs_no_improve += 1
                 if self.rank == 0:
-                    tqdm.write(f"Epoch {epoch} — val   loss: {avg_val_loss:.4f}")
-                    tqdm.write(f"Epoch {epoch} — best  loss: {best_val_loss:.4f}")
-
-                # Save loss history for this epoch
-                self._save_loss_history(stage_name, epoch, avg_train_loss, avg_val_loss)
-
-                # Early stopping - all ranks need to make the same decision
-                should_save = avg_val_loss + 1e-4 < best_val_loss
-                if dist.is_initialized():
-                    save_tensor = torch.tensor(
-                        1 if should_save else 0, device=self.device
+                    tqdm.write(
+                        f"No improvement for {epochs_no_improve}/{EARLY_STOP_PAT} epochs.\n"
                     )
-                    dist.all_reduce(save_tensor, op=dist.ReduceOp.SUM)
-                    should_save = (
-                        save_tensor.item() > 0
-                    )  # If any rank thinks we should save, we save
 
-                if should_save:
-                    best_val_loss = avg_val_loss
-                    epochs_no_improve = 0
-                    self._save_checkpoint(
-                        stage_name, epoch, avg_val_loss, optimizer, scheduler
-                    )
-                    if self.rank == 0:
-                        tqdm.write("✔️  New best model saved.\n")
-                else:
-                    epochs_no_improve += 1
+                # Synchronize early stopping decision across all ranks
+                if epochs_no_improve >= EARLY_STOP_PAT:
                     if self.rank == 0:
                         tqdm.write(
-                            f"No improvement for {epochs_no_improve}/{EARLY_STOP_PAT} epochs.\n"
+                            f"\nEarly stopping triggered after {epoch} epochs."
                         )
+                        tqdm.write(
+                            f"Final stats: best_val_loss={best_val_loss:.4f}, epochs_no_improve={epochs_no_improve}"
+                        )
+                    break
 
-                    # Synchronize early stopping decision across all ranks
-                    if epochs_no_improve >= EARLY_STOP_PAT:
-                        if self.rank == 0:
-                            tqdm.write(
-                                f"\nEarly stopping triggered after {epoch} epochs."
-                            )
-                            tqdm.write(
-                                f"Final stats: best_val_loss={best_val_loss:.4f}, epochs_no_improve={epochs_no_improve}"
-                            )
-                        break
-
-                # Synchronize best_val_loss and epochs_no_improve across all ranks
-                if dist.is_initialized():
-                    best_loss_tensor = torch.tensor(best_val_loss, device=self.device)
-                    epochs_tensor = torch.tensor(epochs_no_improve, device=self.device)
-                    dist.broadcast(best_loss_tensor, src=0)
-                    dist.broadcast(epochs_tensor, src=0)
-                    best_val_loss = best_loss_tensor.item()
-                    epochs_no_improve = int(epochs_tensor.item())
+            # Synchronize best_val_loss and epochs_no_improve across all ranks
+            if dist.is_initialized():
+                best_loss_tensor = torch.tensor(best_val_loss, device=self.device)
+                epochs_tensor = torch.tensor(epochs_no_improve, device=self.device)
+                dist.broadcast(best_loss_tensor, src=0)
+                dist.broadcast(epochs_tensor, src=0)
+                best_val_loss = best_loss_tensor.item()
+                epochs_no_improve = int(epochs_tensor.item())
 
         # Load best model and evaluate
         best_epoch, _ = self._load_checkpoint(stage_name, optimizer, scheduler)
@@ -1241,7 +1327,7 @@ class CurriculumTrainer:
         return metrics
 
     def stage1_mcq(
-        self, batch_size: int = None, eval_only: bool = False
+        self, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ) -> Dict[str, Any]:
         """Stage 1: Multiple Choice Question Answering (TSQA).
 
@@ -1266,7 +1352,7 @@ class CurriculumTrainer:
         )
 
     def stage2_captioning(
-        self, batch_size: int = None, eval_only: bool = False
+        self, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ) -> Dict[str, Any]:
         """Stage 2: Caption Generation (M4).
 
@@ -1289,7 +1375,7 @@ class CurriculumTrainer:
         )
 
     def stage3_cot(
-        self, batch_size: int = None, eval_only: bool = False
+        self, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ) -> Dict[str, Any]:
         """Stage CoT: Chain-of-Thought Reasoning (HAR).
 
@@ -1312,10 +1398,11 @@ class CurriculumTrainer:
             batch_size=batch_size,
             eval_only=eval_only,
             sampler=sampler,
+            force_eval=force_eval,
         )
 
     def stage4_sleep_cot(
-        self, batch_size: int = None, eval_only: bool = False
+        self, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ) -> Dict[str, Any]:
         """Stage 4: Chain-of-Thought Reasoning (SleepEDF).
 
@@ -1338,10 +1425,11 @@ class CurriculumTrainer:
             batch_size=batch_size,
             eval_only=eval_only,
             sampler=sampler,
+            force_eval=force_eval,
         )
 
     def stage5_ecg_cot(
-        self, batch_size: int = None, eval_only: bool = False
+        self, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ) -> Dict[str, Any]:
         """Stage 5: Chain-of-Thought Reasoning (ECG QA CoT).
 
@@ -1364,10 +1452,11 @@ class CurriculumTrainer:
             batch_size=batch_size,
             eval_only=eval_only,
             sampler=sampler,
+            force_eval=force_eval,
         )
 
     def stage4_sleep_cot(
-        self, batch_size: int = None, eval_only: bool = False
+        self, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ) -> Dict[str, Any]:
         """Stage 4: Chain-of-Thought Reasoning (SleepEDF).
 
@@ -1390,10 +1479,11 @@ class CurriculumTrainer:
             batch_size=batch_size,
             eval_only=eval_only,
             sampler=sampler,
+            force_eval=force_eval,
         )
 
     def stage5_ecg_cot(
-        self, batch_size: int = None, eval_only: bool = False
+        self, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ) -> Dict[str, Any]:
         """Stage 5: Chain-of-Thought Reasoning (ECG QA CoT).
 
@@ -1416,19 +1506,20 @@ class CurriculumTrainer:
             batch_size=batch_size,
             eval_only=eval_only,
             sampler=sampler,
+            force_eval=force_eval,
         )
 
     def run_curriculum(
-        self, stages: List[str] = None, batch_size: int = None, eval_only: bool = False
+        self, stages: List[str] = None, batch_size: int = None, eval_only: bool = False, force_eval: bool = False
     ):
         """Run the complete curriculum learning pipeline."""
         if stages is None:
             stages = CURRICULUM_STAGES
 
-        # Filter out completed stages
+        # Filter out completed stages (but allow re-running in eval_only mode)
         incomplete_stages = []
         for stage in stages:
-            if self._is_stage_completed(stage):
+            if self._is_stage_completed(stage) and not eval_only:
                 if self.rank == 0:
                     print(f"⏭️  Skipping completed stage: {stage}")
             else:
@@ -1457,43 +1548,43 @@ class CurriculumTrainer:
 
             if stage == "stage1_mcq":
                 stage_results = self.stage1_mcq(
-                    batch_size=batch_size, eval_only=eval_only
+                    batch_size=batch_size, eval_only=eval_only, force_eval=force_eval
                 )
                 results[stage] = stage_results
                 self._mark_stage_completed(stage, stage_results)
             elif stage == "stage2_captioning":
                 stage_results = self.stage2_captioning(
-                    batch_size=batch_size, eval_only=eval_only
+                    batch_size=batch_size, eval_only=eval_only, force_eval=force_eval
                 )
                 results[stage] = stage_results
                 self._mark_stage_completed(stage, stage_results)
             elif stage == "stage3_cot":
                 stage_results = self.stage3_cot(
-                    batch_size=batch_size, eval_only=eval_only
+                    batch_size=batch_size, eval_only=eval_only, force_eval=force_eval
                 )
                 results[stage] = stage_results
                 self._mark_stage_completed(stage, stage_results)
             elif stage == "stage4_sleep_cot":
                 stage_results = self.stage4_sleep_cot(
-                    batch_size=batch_size, eval_only=eval_only
+                    batch_size=batch_size, eval_only=eval_only, force_eval=force_eval
                 )
                 results[stage] = stage_results
                 self._mark_stage_completed(stage, stage_results)
             elif stage == "stage5_ecg_cot":
                 stage_results = self.stage5_ecg_cot(
-                    batch_size=batch_size, eval_only=eval_only
+                    batch_size=batch_size, eval_only=eval_only, force_eval=force_eval
                 )
                 results[stage] = stage_results
                 self._mark_stage_completed(stage, stage_results)
             elif stage == "stage4_sleep_cot":
                 stage_results = self.stage4_sleep_cot(
-                    batch_size=batch_size, eval_only=eval_only
+                    batch_size=batch_size, eval_only=eval_only, force_eval=force_eval
                 )
                 results[stage] = stage_results
                 self._mark_stage_completed(stage, stage_results)
             elif stage == "stage5_ecg_cot":
                 stage_results = self.stage5_ecg_cot(
-                    batch_size=batch_size, eval_only=eval_only
+                    batch_size=batch_size, eval_only=eval_only, force_eval=force_eval
                 )
                 results[stage] = stage_results
                 self._mark_stage_completed(stage, stage_results)
@@ -1713,6 +1804,18 @@ def main():
         action="store_true",
         help="Skip training and only run evaluation (requires existing checkpoint)",
     )
+    parser.add_argument(
+        "--force_eval",
+        default=False,
+        action="store_true",
+        help="Force re-evaluation even if evaluation was already completed",
+    )
+    parser.add_argument(
+        "--subsample_pct",
+        type=float,
+        default=None,
+        help="Subsample percentage of dataset (e.g., 1.0 for 1%, 10.0 for 10%)",
+    )
 
     # Model-specific arguments
     parser.add_argument(
@@ -1765,10 +1868,11 @@ def main():
         dist_backend=args.dist_backend,
         local_rank=args.local_rank,
         llm_id=args.llm_id,
+        subsample_pct=args.subsample_pct,
     )
 
     # Run curriculum
-    results = trainer.run_curriculum(args.stages, args.batch_size, args.eval_only)
+    results = trainer.run_curriculum(args.stages, args.batch_size, args.eval_only, args.force_eval)
 
     # Print summary
     logger.info("Final Results Summary:")

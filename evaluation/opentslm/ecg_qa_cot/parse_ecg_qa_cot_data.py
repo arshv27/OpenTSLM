@@ -300,14 +300,16 @@ def extract_structured_data(input_file):
                 # Parse JSON line
                 data = json.loads(line.strip())
                 
-                # Extract generated and gold fields - these are required
-                generated_text = data.get('generated_answer')
-                gold_text = data.get('target_answer')
+                # Extract generated and gold fields - support both formats
+                # Format 1: generated_answer/target_answer (baseline format)
+                # Format 2: generated/gold (OpenTSLM format)
+                generated_text = data.get('generated_answer') or data.get('generated')
+                gold_text = data.get('target_answer') or data.get('gold')
                 
                 if generated_text is None:
-                    raise ValueError(f"Missing 'generated' field in line {line_num}")
+                    raise ValueError(f"Missing 'generated' or 'generated_answer' field in line {line_num}")
                 if gold_text is None:
-                    raise ValueError(f"Missing 'gold' field in line {line_num}")
+                    raise ValueError(f"Missing 'gold' or 'target_answer' field in line {line_num}")
                 
                 # Extract template_id and ecg_id - these are required for ECG-QA evaluation
                 template_id = data.get('template_id')
@@ -377,8 +379,24 @@ def extract_answer(text):
     return answer
 
 if __name__ == "__main__":
-    current_dir = Path(__file__).parent
-    input_file = current_dir / "evaluation_results_openai-gpt-4o_ecgqacotqadataset.jsonl"
-    clean_output = current_dir / "evaluation_results_openai-gpt-4o_ecgqacotqadataset.clean.jsonl"
+    import sys
+    
+    if len(sys.argv) > 1:
+        # Use command-line argument if provided
+        input_file = Path(sys.argv[1])
+        if len(sys.argv) > 2:
+            clean_output = Path(sys.argv[2])
+        else:
+            clean_output = input_file.parent / f"{input_file.stem}.clean.jsonl"
+    else:
+        # Default to hardcoded path for backward compatibility
+        current_dir = Path(__file__).parent
+        input_file = current_dir / "evaluation_results_openai-gpt-4o_ecgqacotqadataset.jsonl"
+        clean_output = current_dir / "evaluation_results_openai-gpt-4o_ecgqacotqadataset.clean.jsonl"
+    
+    if not input_file.exists():
+        print(f"Error: Input file not found: {input_file}")
+        print(f"Usage: python {sys.argv[0]} <input_file.jsonl> [output_file.jsonl]")
+        sys.exit(1)
     
     parse_ecg_qa_cot_jsonl(input_file, clean_output)

@@ -50,7 +50,7 @@ class OpenTSLMFlamingo(TimeSeriesLLM):
     ):
         super().__init__(device)
         print(f"Flamingo Using device: {self.device}")
-        time_series_encoder = CNNTokenizer().to(device)
+        time_series_encoder = CNNTokenizer(max_patches=1024).to(device)
 
         text_tokenizer = AutoTokenizer.from_pretrained(
             llm_id,
@@ -68,6 +68,9 @@ class OpenTSLMFlamingo(TimeSeriesLLM):
             attn_implementation="eager",
         )
 
+        # Set padding_side to left for decoder-only models during generation
+        text_tokenizer.padding_side = "left"
+        
         # add Flamingo special tokens to the tokenizer
         text_tokenizer.add_special_tokens(
             {"additional_special_tokens": ["<|endofchunk|>", "<image>"]}
@@ -75,6 +78,9 @@ class OpenTSLMFlamingo(TimeSeriesLLM):
         if text_tokenizer.pad_token is None:
             text_tokenizer.add_special_tokens({"pad_token": "<PAD>"})
             text_tokenizer.pad_token = "<PAD>"
+        
+        # Verify padding_side is set correctly
+        assert text_tokenizer.padding_side == "left", f"Tokenizer padding_side should be 'left' but is '{text_tokenizer.padding_side}'"
 
         # convert LM to FlamingoLM
         extend_instance(lang_encoder, FlamingoLMMixin)
@@ -249,6 +255,10 @@ class OpenTSLMFlamingo(TimeSeriesLLM):
     def generate(
         self, batch: List[Dict[str, any]], max_new_tokens: int = 50, **generate_kwargs
     ) -> List[str]:
+        # Ensure tokenizer padding_side is set correctly for generation
+        if self.text_tokenizer.padding_side != "left":
+            self.text_tokenizer.padding_side = "left"
+        
         # Temporarily disable compilation to avoid data-dependent operation issues
         original_disable = torch._dynamo.config.disable
         torch._dynamo.config.disable = True

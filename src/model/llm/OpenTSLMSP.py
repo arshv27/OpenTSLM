@@ -38,10 +38,14 @@ class OpenTSLMSP(TimeSeriesLLM):
     ):
         super().__init__(device)
 
-        # 1) tokenizer (ensure pad_token exists)
+        # 1) tokenizer (ensure pad_token exists and padding_side is left for generation)
         self.tokenizer = AutoTokenizer.from_pretrained(llm_id, use_fast=True)
+        # Set padding_side BEFORE setting pad_token to ensure it's applied correctly
+        self.tokenizer.padding_side = "left"  # Required for decoder-only models during generation
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
+        # Verify padding_side is set correctly
+        assert self.tokenizer.padding_side == "left", f"Tokenizer padding_side should be 'left' but is '{self.tokenizer.padding_side}'"
 
         # 2) load LLM
         self.llm = AutoModelForCausalLM.from_pretrained(
@@ -53,7 +57,7 @@ class OpenTSLMSP(TimeSeriesLLM):
         self.llm.resize_token_embeddings(len(self.tokenizer))
 
         # 3) encoder + projector (now internal)
-        self.encoder = TransformerCNNEncoder().to(device)
+        self.encoder = TransformerCNNEncoder(max_patches=1024).to(device)
         self.projector = MLPProjector(
             ENCODER_OUTPUT_DIM, self.llm.config.hidden_size, device=device
         ).to(device)
@@ -238,7 +242,7 @@ class OpenTSLMSP(TimeSeriesLLM):
 
         # 2) Tokenize & embed all texts
         tok = self.tokenizer(
-            all_texts, return_tensors="pt", padding=True, truncation=True
+            all_texts, return_tensors="pt", padding=True, truncation=True, max_length=256
         )
         input_ids = tok.input_ids.to(device, non_blocking=True)
         attn_mask = tok.attention_mask.to(device, non_blocking=True)
@@ -312,20 +316,37 @@ class OpenTSLMSP(TimeSeriesLLM):
             all_seq_embeds.append(torch.cat(seq_embeds, dim=0))
             all_seq_masks.append(torch.cat(seq_masks, dim=0))
 
-        # 5) Batch-pad the final sequences
-        inputs_embeds = pad_sequence(all_seq_embeds, batch_first=True)  # [B, L_max, H]
-        attention_mask = pad_sequence(all_seq_masks, batch_first=True)  # [B, L_max]
+        # 5) Batch-pad the final sequences with LEFT padding for decoder-only models
+        # pad_sequence pads on the right, so we need to manually pad on the left
+        max_len = max(seq.size(0) for seq in all_seq_embeds)
+        batch_size = len(all_seq_embeds)
+        hidden_dim = all_seq_embeds[0].size(1)
+        
+        # Create left-padded tensors
+        inputs_embeds = torch.zeros(batch_size, max_len, hidden_dim, device=self.device, dtype=all_seq_embeds[0].dtype)
+        attention_mask = torch.zeros(batch_size, max_len, device=self.device, dtype=torch.long)
+        
+        for i, (seq_emb, seq_mask) in enumerate(zip(all_seq_embeds, all_seq_masks)):
+            seq_len = seq_emb.size(0)
+            # Pad on the left: place sequence at the end
+            inputs_embeds[i, -seq_len:, :] = seq_emb
+            attention_mask[i, -seq_len:] = seq_mask
 
         return inputs_embeds, attention_mask
 
     def generate(
         self, batch: List[Dict[str, any]], max_new_tokens: int = 50, **generate_kwargs
     ) -> List[str]:
+        # Ensure tokenizer padding_side is set correctly for generation
+        if self.tokenizer.padding_side != "left":
+            self.tokenizer.padding_side = "left"
+        
         inputs_embeds, attention_mask = self.pad_and_apply_batch(batch)
         gen_ids = self.llm.generate(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             max_new_tokens=max_new_tokens,
+            pad_token_id=self.tokenizer.pad_token_id,
             **generate_kwargs,
         )
         return self.tokenizer.batch_decode(gen_ids, skip_special_tokens=True)
@@ -342,7 +363,7 @@ class OpenTSLMSP(TimeSeriesLLM):
 
         # tokenize answers
         ans_tok = self.tokenizer(
-            answers, return_tensors="pt", padding=True, truncation=True
+            answers, return_tensors="pt", padding=True, truncation=True, max_length=256
         )
         ans_ids = ans_tok.input_ids.to(self.device, non_blocking=True)
         ans_mask = ans_tok.attention_mask.to(self.device, non_blocking=True)
